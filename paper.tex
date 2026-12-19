@@ -1,0 +1,369 @@
+\documentclass[conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage{graphicx}
+\graphicspath{{./}{charts/}}
+\usepackage{textcomp}
+\usepackage{xcolor}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{multirow}
+\usepackage{tabularx}
+\usepackage{url}
+\usepackage{balance}
+
+\def\BibTeX{{\rm B\kern-.05em{\sc i\kern-.025em b}\kern-.08em
+    T\kern-.1667em\lower.7ex\hbox{E}\kern-.125emX}}
+
+\begin{document}
+
+\title{AdaptSYN-Shield: A Three-Phase Adaptive, Zero-Polling, and Anti-TCAM-Bloat Framework for TCP SYN Flood Mitigation in SDN}
+
+\author{
+\IEEEauthorblockN{Sakib Sadman}
+\IEEEauthorblockA{\textit{Department of Computer Science and Engineering}\\
+\textit{Software-Defined Networking Security Lab}\\
+sakib@example.edu}
+\and
+\IEEEauthorblockN{Razoanur Rahman}
+\IEEEauthorblockA{\textit{Department of Computer Science and Engineering}\\
+\textit{Software-Defined Networking Security Lab}\\
+razoanur@example.edu}
+\and
+\IEEEauthorblockN{Rahatul Islam Ratul}
+\IEEEauthorblockA{\textit{Department of Computer Science and Engineering}\\
+\textit{Software-Defined Networking Security Lab}\\
+rahatul@example.edu}
+}
+
+\maketitle
+
+\begin{abstract}
+Software-Defined Networking (SDN) centralizes network control via the OpenFlow control/data-plane split, but this architectural separation exposes both the controller and switch Ternary Content-Addressable Memory (TCAM) tables to TCP SYN flooding attacks. Existing defenses typically rely on per-IP blacklist rules that cause severe TCAM bloat under IP-spoofed floods, periodic switch flow-stats polling that adds control-plane overhead, or fixed rate thresholds that falsely block legitimate flash crowds. This paper presents \textbf{AdaptSYN-Shield}, a three-phase, zero-polling, anti-TCAM-bloat defense framework implemented on POX (OpenFlow 1.0) and evaluated on Mininet with Open vSwitch (OVS) across spoofed SYN flood, distributed botnet SYN flood, and legitimate flash crowd scenarios. Experimental results from real 60-second benchmark runs demonstrate that under a spoofed SYN flood, AdaptSYN-Shield reduces mean OVS flow entries on the edge switch (\texttt{s4}) from 15{,}404.07 (SF-DaM baseline) and 5{,}718.02 (No Defense) to 80.02—a 99.48\% and 98.60\% reduction, respectively—and collapses the steady-state table to 3 entries (99.99\% below SF-DaM's peak of 28{,}925), while cutting mean POX CPU usage by 99.86\% relative to No Defense (0.08\% vs.\ 61.21\%) and reducing mean legitimate HTTP latency by 41.82\% compared to SF-DaM (92.93\,ms vs.\ 159.73\,ms). Under a three-attacker botnet flood, AdaptSYN-Shield preserves 100.0\% legitimate HTTP survival (vs.\ 35.0\% under No Defense) while lowering mean CPU usage by 98.87\% (1.02\% vs.\ 90.34\%) and mean latency by 81.84\% (290.94\,ms vs.\ 1{,}602.06\,ms). During a legitimate flash crowd, AdaptSYN-Shield sustains 100.0\% HTTP 200 success (vs.\ 1.7\% under SF-DaM, which falsely blocked all four legitimate clients for 60 consecutive seconds), achieving 95.33\% lower mean latency (91.93\,ms vs.\ 1{,}968.59\,ms) and 90.02\% lower mean controller CPU utilization (0.07\% vs.\ 0.67\%) than SF-DaM.
+\end{abstract}
+
+\begin{IEEEkeywords}
+Software-Defined Networking, TCP SYN Flood, TCAM Bloat, OpenFlow, Adaptive Threshold, Zero-Polling, Flash Crowd Resilience, POX Controller
+\end{IEEEkeywords}
+
+\section{Introduction}
+Software-Defined Networking (SDN) decouples the logically centralized control plane from the distributed data plane, enabling programmable traffic engineering and rapid security policy deployment through southbound interfaces such as OpenFlow~\cite{setitra2024,jain2024}. However, this decoupling introduces two coupled bottlenecks during volumetric TCP SYN flooding attacks. First, unmatched ingress packets generate \texttt{Packet-In} messages toward the controller, exhausting controller CPU cycles and saturating the control channel. Second, naive reactive defenses that install one drop rule per spoofed source IP rapidly exhaust finite switch Ternary Content-Addressable Memory (TCAM)—a failure mode known as \emph{TCAM bloat}—forcing expensive rule evictions or dropping legitimate entries.
+
+TCP SYN floods manifest in distinct operational patterns that stress different weaknesses of SDN defenses~\cite{rabed2026,mohammadi2017}:
+\begin{itemize}
+    \item \emph{Randomized IP-spoofed floods}, where a single attacker emits thousands of SYNs carrying forged source IP addresses per second, defeating per-IP blacklisting and overflowing switch flow tables.
+    \item \emph{Distributed botnet floods}, where multiple compromised hosts use legitimate, ARP-bound source identities to send incomplete handshakes that bypass static MAC/IP binding checks.
+    \item \emph{Legitimate flash crowds}, where sudden surges of benign clients generate high SYN rates that exceed rigid static thresholds, triggering false-positive blocking and self-inflicted denial of service~\cite{shalini2022}.
+\end{itemize}
+
+Prior SDN countermeasures partially address these threats, yet commonly suffer from at least one of three limitations: (i) active \texttt{ofp\_flow\_stats\_request} polling every 1--2\,s that wastes control-plane bandwidth and CPU, (ii) per-spoofed-IP drop rules that scale linearly with forged addresses, or (iii) fixed thresholds lacking handshake-completion validation and grace windows for flash crowds.
+
+To overcome these limitations simultaneously, we design, implement, and empirically evaluate \textbf{AdaptSYN-Shield}, a lightweight three-phase OpenFlow defense running directly on the POX controller without machine-learning training overhead or active switch polling. The key contributions of this work are threefold:
+\begin{enumerate}
+    \item \textbf{Whitelist-First Anti-TCAM-Bloat Spoof Shield (Phase~1):} Instead of installing one rule per spoofed source IP, AdaptSYN-Shield dynamically binds legitimate $(\text{dpid}, \text{in\_port}, \text{MAC}, \text{IP})$ tuples on edge access ports and reacts to $>5$ spoofed SYNs/s with a consolidated \emph{two-rule} OpenFlow policy (Priority~350 allow for registered host tuples and Priority~300 drop for remaining TCP traffic on that port), bounding spoof-shield TCAM consumption to $O(1)$ per offending port regardless of spoofed IP entropy.
+    \item \textbf{Adaptive EWMA Rate Monitor with Zero-Polling Passive Handshake Verification (Phases~2 \& 3):} Rather than polling switch flow statistics, AdaptSYN-Shield maintains an adaptive threshold $K_t = \max(15, \mu_t + 3\sigma_t)$ updated exclusively from benign 1\,s windows and passively computes the completed-handshake ratio $\gamma = \text{ACKs}/\text{SYNs}$ for escalated hosts. Benign bursts ($\gamma \ge 0.30$) receive a 10\,s \emph{Trust Token}; borderline hosts enter a 2\,s \emph{micro-probation} window before flow-granular blocking with graduated idle timeouts ($30\text{s} \rightarrow 60\text{s} \rightarrow 120\text{s}$).
+    \item \textbf{Real Mininet/OVS/POX Benchmark Evaluation:} We implement both AdaptSYN-Shield and a simplified SF-DaM baseline~\cite{rabed2026} alongside an L2 learning switch (No Defense) in an OpenFlow 1.0 Mininet testbed and quantify flow-table growth, controller CPU utilization, legitimate HTTP survival, latency, and false positives across spoofed, botnet, and flash crowd scenarios using strictly real experimental telemetry.
+\end{enumerate}
+
+The remainder of this paper is organized as follows. Section~\ref{sec:related} reviews related work and presents a comparative summary table. Section~\ref{sec:architecture} details the three-phase AdaptSYN-Shield architecture and pseudocode. Section~\ref{sec:setup} describes the experimental testbed and traffic scenarios. Section~\ref{sec:results} presents and discusses the empirical results, figures, and measurement limitations. Section~\ref{sec:conclusion} concludes the paper and outlines future work.
+
+\section{Related Work}
+\label{sec:related}
+SDN DDoS and TCP SYN flood mitigation has attracted substantial attention across surveys, statistical/stateful controllers, proxy-based defenses, and machine-learning pipelines. Table~\ref{tab:related_comparison} compares ten representative studies against AdaptSYN-Shield across detection paradigm, polling requirement, TCAM-bloat resistance, and flash crowd discrimination.
+
+\textbf{Surveys and ML-Driven Approaches.} Setitra \emph{et al.}~\cite{setitra2024} provide a comprehensive taxonomy of DoS/DDoS attacks in SDN, highlighting control-channel saturation, flow-table exhaustion, and the need for lightweight edge mitigation. Jain \emph{et al.}~\cite{jain2024} similarly survey detection and mitigation architectures across statistical, entropy, and ML methods, noting that heavy polling and high inference latency hinder real-time deployment. Haque \emph{et al.}~\cite{haque2025} evaluate supervised ML classifiers (Random Forest, XGBoost, SVC, KNN, and MLP) for SDN DDoS detection under balanced and imbalanced datasets, demonstrating high classification accuracy with Random Forest and XGBoost. However, offline-trained ML pipelines depend on feature collection, retraining for concept drift, and additional inference latency that pure rule-and-handshake controllers avoid.
+
+\textbf{Proxy and Stateful SYN-Flood Defenses.} Fichera \emph{et al.}~\cite{fichera2015} introduce OPERETTA, an OpenFlow controller proxy that replies to incoming SYNs with crafted SYN-ACK challenges and installs forwarding rules only after valid client verification, protecting web servers from spoofed floods at the cost of controller-side proxying overhead on every connection. Mohammadi \emph{et al.}~\cite{mohammadi2017} propose SLICOTS, a lightweight SDN countermeasure that monitors half-open TCP connections and installs temporary drop rules for offending hosts; while effective, periodic monitoring and per-source rules can still incur rule growth under high-rate randomized spoofing. In subsequent work, Mohammadi \emph{et al.}~\cite{mohammadi2019} present SYN-Guard, employing a controller-resident SYN-proxy validation strategy to filter illegitimate connection requests before they reach backend targets. Ravi \emph{et al.}~\cite{ravi2021} design AEGIS, which integrates authentication/defense mechanisms to protect the SDN controller itself from TCP SYN floods.
+
+\textbf{Statistical, Proactive, and Lightweight Threshold Defenses.} Shalini \emph{et al.}~\cite{shalini2022} propose DOCUS, a three-tier scheme combining modified CUSUM change-point detection with flash-traffic discrimination to separate legitimate traffic spikes from DDoS floods. Adhikari \emph{et al.}~\cite{adhikari2025} present ProDetect, a proactive controller-side TCP SYN flood detector designed to flag flooding early. Most recently, Rabed \emph{et al.}~\cite{rabed2026} introduce SF-DaM, a lightweight controller-based defense combining spoofing detection, fixed threshold monitoring, and behavioral validation. While SF-DaM achieves fast blocking against botnet attackers, fixed thresholds without adaptive baselines, active flow-stats polling, and per-spoofed-IP drop rules remain vulnerable to TCAM bloat under randomized IP spoofing and false positives during intense legitimate flash crowds—precisely the gaps targeted by AdaptSYN-Shield.
+
+\begin{table*}[t]
+\centering
+\caption{Qualitative Comparison of Related SDN DDoS/SYN Flood Defenses and AdaptSYN-Shield}
+\label{tab:related_comparison}
+\footnotesize
+\renewcommand{\arraystretch}{1.15}
+\begin{tabular}{@{}p{2.35cm}p{2.85cm}p{1.6cm}p{1.9cm}p{1.7cm}p{2.55cm}p{2.3cm}@{}}
+\toprule
+\textbf{Work (Year)} & \textbf{Mechanism / Paradigm} & \textbf{Zero Flow-Stats Polling} & \textbf{Anti-TCAM-Bloat ($O(1)$ Spoof Shield)} & \textbf{Adaptive Threshold} & \textbf{Flash Crowd Discrimination} & \textbf{Primary Limitation / Gap} \\
+\midrule
+Setitra \emph{et al.}~\cite{setitra2024} & Comprehensive SDN DoS/DDoS survey & N/A & N/A & N/A & Identifies need & Survey only; no protocol implementation \\
+Jain \emph{et al.}~\cite{jain2024} & SDN DDoS defense survey & N/A & N/A & N/A & Discussed & Survey only; highlights polling/ML cost \\
+Haque \emph{et al.}~\cite{haque2025} & ML classifiers (RF, XGB, SVC, KNN, MLP) & Depends on collector & No & Learned model & Dataset-dependent & Offline training \& feature-pipeline overhead \\
+Rabed \emph{et al.} (SF-DaM)~\cite{rabed2026} & Spoofing check + threshold + validation & No (periodic polling) & No (per-IP drop) & Fixed/static threshold & Limited under burst & TCAM growth on spoofing; FP on flash crowds \\
+Mohammadi \emph{et al.} (SLICOTS)~\cite{mohammadi2017} & Half-open TCP state tracking & Partial / monitoring & No (per-host rules) & Semi-static & Limited & Rule pressure under randomized spoofing \\
+Mohammadi \emph{et al.} (SYN-Guard)~\cite{mohammadi2019} & Controller-side SYN-proxy & Yes (event-driven) & Partial & Proxy-based & Handshake-based & Controller proxy overhead per new flow \\
+Fichera \emph{et al.} (OPERETTA)~\cite{fichera2015} & OpenFlow SYN-ACK challenge proxy & Yes (event-driven) & Partial & Proxy-based & Handshake-based & Forged SYN-ACK cost on controller \\
+Ravi \emph{et al.} (AEGIS)~\cite{ravi2021} & Controller-centric SYN flood defense & Partial & Partial & Threshold/state & Moderate & Added controller-side auth/state cost \\
+Shalini \emph{et al.} (DOCUS)~\cite{shalini2022} & Modified CUSUM + ML flash filter & Partial & No & Adaptive (CUSUM) & Yes (3-tier) & Multi-tier ML activation complexity \\
+Adhikari \emph{et al.} (ProDetect)~\cite{adhikari2025} & Proactive controller SYN detection & Partial & No & Heuristic / proactive & Limited & No 2-rule spoof shield or trust token \\
+\midrule
+\textbf{AdaptSYN-Shield (Ours)} & \textbf{3-Phase: Whitelist-First + EWMA + Passive $\gamma$} & \textbf{Yes (0 polls)} & \textbf{Yes (2 rules/port)} & \textbf{Yes ($K_t=\mu+3\sigma$)} & \textbf{Yes (2\,s probation + 10\,s token)} & \textbf{OF 1.0 lacks TCP flag match} \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\section{Proposed AdaptSYN-Shield Framework}
+\label{sec:architecture}
+AdaptSYN-Shield operates as an event-driven POX controller module combining standard L2 MAC learning with three lightweight, tightly coupled mitigation phases. Unlike polling-based controllers, AdaptSYN-Shield \emph{never} emits \texttt{ofp\_flow\_stats\_request} messages; all detection relies strictly on existing \texttt{Packet-In} control events triggered during connection setup. To preserve visibility of the 3-way TCP handshake while keeping bulk traffic in the data plane, pure \texttt{SYN} and \texttt{SYN-ACK} packets are forwarded via \texttt{Packet-Out}, whereas the final handshake \texttt{ACK} (and subsequent established packets) triggers installation of an exact-match fast-path flow rule (\texttt{idle\_timeout=15\,s}, Priority~200). Non-TCP IPv4 traffic (ARP excepted for dynamic binding) installs standard L2 forwarding rules (\texttt{idle\_timeout=30\,s}, Priority~100).
+
+\subsection{Phase 1: Whitelist-First Anti-TCAM-Bloat Spoof Shield}
+During normal ARP and non-TCP traffic, AdaptSYN-Shield dynamically builds a host-binding table $\mathcal{B}(\text{dpid}, p)$ mapping each ingress port $p$ to its observed $(\text{src\_mac}, \text{src\_ip})$ pair(s). To prevent accidental lockdown of inter-switch trunk ports, the controller tracks the set of distinct source MAC addresses $\mathcal{M}(\text{dpid}, p)$ per port: a port is classified as an \emph{edge/access port} only while $|\mathcal{M}(\text{dpid}, p)| \le 1$. Moreover, each host's home port $\text{home}(m, \text{ip})$ is recorded on its \emph{first-seen} edge switch (\texttt{setdefault}), ensuring downstream core switches do not overwrite edge provenance and avoiding double-counting across multi-hop paths.
+
+When a pure TCP \texttt{SYN} arrives on an access port whose binding table $\mathcal{B}(\text{dpid}, p)$ is non-empty and $(m, \text{ip}) \notin \mathcal{B}(\text{dpid}, p)$—or when $\text{ip}$ is already legitimately bound to a different MAC elsewhere—the packet is dropped immediately and the port's per-second spoof counter $c_{\text{spoof}}(\text{dpid}, p)$ is incremented. As soon as
+\begin{equation}
+    c_{\text{spoof}}(\text{dpid}, p) > \tau_{\text{spoof}} \quad (\tau_{\text{spoof}} = 5\text{ SYNs/s}),
+\end{equation}
+AdaptSYN-Shield installs exactly \textbf{two} rule tiers on that offending ingress port rather than one rule per spoofed IP:
+\begin{itemize}
+    \item \textbf{Priority 350 (ALLOW):} Matches $(\text{in\_port}=p, \text{dl\_type}=\text{0x0800}, \text{nw\_proto}=6, \text{dl\_src}=m, \text{nw\_src}=\text{ip})$ for the registered legitimate tuple(s) on port $p$, steering legitimate packets to \texttt{OFPP\_CONTROLLER} so they continue to be forwarded cleanly.
+    \item \textbf{Priority 300 (DROP):} Matches $(\text{in\_port}=p, \text{dl\_type}=\text{0x0800}, \text{nw\_proto}=6)$ with an empty action list, \texttt{idle\_timeout=60\,s}, and \texttt{OFPFF\_SEND\_FLOW\_REM}. Because OpenFlow 1.0 lacks TCP flag match fields, this rule drops all non-whitelisted TCP traffic arriving on port $p$.
+\end{itemize}
+In a point-to-point access topology (one host per switch port), this bounds spoof-mitigation TCAM overhead to \textbf{2 rules per attacking port} regardless of whether an attacker rotates through $10^2$ or $10^6$ forged IPv4 addresses. Upon receipt of \texttt{FlowRemoved} for Priority~300, the paired Priority~350 rule is strictly deleted so stale entries do not accumulate.
+
+\subsection{Phase 2: Adaptive EWMA Rate Monitor}
+Distributed botnet hosts use their genuine ARP-bound $(\text{MAC}, \text{IP})$ pairs, passing Phase~1. AdaptSYN-Shield therefore counts pure TCP SYNs $r_h(t)$ per host identity $h=(m, \text{ip})$ over 1-second windows (counted strictly once at $\text{home}(h)$) and compares $r_h(t)$ against an adaptive Exponentially Weighted Moving Average (EWMA) threshold $K_t$:
+\begin{align}
+    \mu_t &= (1 - \alpha)\,\mu_{t-1} + \alpha\, r_h(t), \\
+    \sigma_t^2 &= (1 - \alpha)\!\left(\sigma_{t-1}^2 + \alpha\,(r_h(t) - \mu_{t-1})^2\right), \\
+    K_t &= \max\!\left(15,\; \mu_t + 3\sigma_t\right),
+\end{align}
+with smoothing factor $\alpha = 0.2$, initial baseline $\mu_0 = 5.0$, and $\sigma_0^2 = 4.0$ (yielding $K_0 = 15$). Crucially, $\mu_t$ and $\sigma_t^2$ are updated \emph{only} from benign windows ($r_h(t) \le K_t$, or Trust-Token-verified bursts with $\gamma \ge 0.30$), preventing attackers from poisoning the adaptive baseline upward. Normal hosts ($r_h(t) \le K_t$) are forwarded immediately with zero blocking delay.
+
+\subsection{Phase 3: Zero-Polling Passive Handshake, Micro-Probation, and Trust Token}
+To distinguish legitimate flash crowds from botnet SYN floods without polling switches, AdaptSYN-Shield tracks pending 3-way handshakes by 4-tuple $(\text{src\_ip}, \text{src\_port}, \text{dst\_ip}, \text{dst\_port})$. When the client emits a pure final \texttt{ACK} matching an entry in the pending table, the entry is popped and the host's completed-handshake counter $a_h(t)$ is incremented exactly once (preventing subsequent data ACKs from inflating $\gamma$ above 1.0). When a host exceeds $K_t$ in Phase~2, the controller computes the handshake completion ratio:
+\begin{equation}
+    \gamma_h = \frac{a_h}{\max(r_h, 1)}.
+\end{equation}
+Three actions govern escalation:
+\begin{enumerate}
+    \item \textbf{Trust Token ($\gamma_h \ge 0.30$):} The burst exhibits genuine TCP handshake completion. The host is forwarded normally and granted a \textbf{10\,s Trust Token}, suppressing repeated re-escalation during legitimate flash crowds.
+    \item \textbf{2\,s Micro-Probation ($\gamma_h < 0.30$, first offense):} Because burst boundaries can temporarily depress $\gamma_h$ for legitimate clients with in-flight handshakes, the host is placed into a 2-second probation window (cumulative $\text{SYN}/\text{ACK}$ counts across the extra 2\,s). Packets continue passing during probation so legitimate clients can finish their handshakes.
+    \item \textbf{Flow-Granular Graduated Drop (probation failed, $\gamma_h < 0.30$):} A Priority~400 DROP rule matching $(\text{in\_port}, \text{dl\_src}, \text{nw\_src}, \text{dl\_type}=\text{0x0800}, \text{nw\_proto}=6)$ is installed on the host's edge switch with graduated \texttt{idle\_timeout} values: $30\text{s} \rightarrow 60\text{s} \rightarrow 120\text{s}$ across repeated offenses.
+\end{enumerate}
+
+Algorithm~\ref{alg:adaptsyn} summarizes the complete packet-handling and 1-second control loop.
+
+\begin{algorithm}[t]
+\caption{AdaptSYN-Shield Packet-In and 1-s Control Loop}
+\label{alg:adaptsyn}
+\footnotesize
+\begin{algorithmic}[1]
+\Require Packet $pkt$ on switch $d$, port $p$; $\tau_{\text{spoof}}=5$, $\alpha=0.2$, $\gamma_{\min}=0.30$, $T_{\text{tok}}=10\text{s}$, $T_{\text{prob}}=2\text{s}$
+\Ensure Forwarding action or minimal OpenFlow drop/allow rules
+\State Learn L2 mapping $\text{mac\_to\_port}[d][pkt.\text{src}] \gets p$
+\If{$pkt$ is ARP or non-TCP IPv4}
+    \State Update $\mathcal{M}(d,p)$; if $|\mathcal{M}(d,p)| \le 1$, bind $(m,\text{ip})$ to $\mathcal{B}(d,p)$ and set $\text{home}(m,\text{ip})$ if unset
+    \State Forward via L2 learning (install Priority~100 for non-ARP)
+    \State \Return
+\EndIf
+\State Let $h \gets (pkt.\text{src\_mac}, pkt.\text{src\_ip})$
+\If{$pkt$ is pure TCP SYN} \Comment{Phase 1}
+    \If{$|\mathcal{M}(d,p)| \le 1$ and $(h \notin \mathcal{B}(d,p)$ or IP--MAC conflict$)$}
+        \State $c_{\text{spoof}}(d,p) \gets c_{\text{spoof}}(d,p) + 1$
+        \If{$c_{\text{spoof}}(d,p) > \tau_{\text{spoof}}$ and $(d,p)$ not shielded}
+            \State Install Prio 350 ALLOW for $\mathcal{B}(d,p)$ $\to$ \texttt{CONTROLLER}
+            \State Install Prio 300 DROP on port $p$ (\texttt{idle\_timeout=60s})
+        \EndIf
+        \State \Return \textit{(drop spoofed SYN)}
+    \EndIf
+    \If{$\text{home}(h) = (d,p)$ and $h$ not hard-blocked}
+        \State $r_h \gets r_h + 1$; record 4-tuple in \textit{pending}
+    \EndIf
+    \State Forward via \texttt{Packet-Out} \Comment{retain final ACK visibility}
+\ElsIf{$pkt$ is pure ACK matching \textit{pending}}
+    \State Pop 4-tuple; $a_h \gets a_h + 1$ \Comment{count handshake once}
+    \State Forward and install Prio 200 fast-path flow (\texttt{idle\_timeout=15s})
+\EndIf
+\Statex \textbf{Every 1.0\,s tick (Phases 2 \& 3, Zero Polling):}
+\ForAll{active host $h$ not hard-blocked}
+    \If{$h$ holds valid Trust Token}
+        \State If $\gamma_h \ge \gamma_{\min}$, update EWMA $(\mu_t, \sigma_t, K_t)$; \textbf{continue}
+    \ElsIf{$h$ in probation and $t \ge t_{\text{exp}}(h)$}
+        \State Evaluate cumulative $\gamma_h = \text{acks}/\max(\text{syns},1)$
+        \If{$\gamma_h \ge \gamma_{\min}$} grant Trust Token ($T_{\text{tok}}$)
+        \Else~install Prio 400 DROP $(p,m,\text{ip})$ with timeout $30{\to}60{\to}120\text{s}$
+        \EndIf
+    \ElsIf{$r_h \le K_t$}
+        \State Update EWMA: $K_t \gets \max(15, \mu_t + 3\sigma_t)$
+    \Else
+        \State Compute $\gamma_h = a_h / \max(r_h, 1)$
+        \If{$\gamma_h \ge \gamma_{\min}$} grant Trust Token ($T_{\text{tok}}$)
+        \Else~place $h$ in $T_{\text{prob}}=2\text{s}$ micro-probation
+        \EndIf
+    \EndIf
+\EndFor
+\State Reset 1\,s counters $r_h, a_h, c_{\text{spoof}}$
+\end{algorithmic}
+\end{algorithm}
+
+\subsection{Complexity and Rule-Footprint Analysis}
+Under a single-port randomized spoofed SYN flood generating $N$ distinct source IPs, per-IP defenses such as SF-DaM install $O(N)$ drop entries, whereas AdaptSYN-Shield installs exactly $O(1)$ rules (2 entries: Priority~350 + Priority~300). Under a $B$-host botnet flood, AdaptSYN-Shield installs $B$ Priority~400 drop entries (one per offending host). Because no \texttt{ofp\_flow\_stats\_request} messages are issued, active polling bandwidth and switch reply processing are identically zero ($0$ requests/s vs.\ $S/2$ requests/s for a 2\,s polling interval across $S$ switches).
+
+\section{Experimental Setup}
+\label{sec:setup}
+All experiments were executed in a real Mininet emulation environment running on \textbf{Ubuntu 22.04.5 LTS} with \textbf{Python 3.10.12}, \textbf{Mininet 2.3.0}, \textbf{Open vSwitch (OVS) 2.17.12} (\texttt{OpenFlow10}), and the \textbf{POX} controller (\texttt{gar-experimental} Python~3 branch) listening on \texttt{127.0.0.1:6633}.
+
+\subsection{Network Topology}
+The custom topology (\texttt{SDNBenchmarkTopo}) comprises 1 core switch (\texttt{s1}) connected in a tree to 3 edge switches (\texttt{s2}, \texttt{s3}, \texttt{s4}) and 12 hosts with deterministic IPv4/MAC assignments (\texttt{10.0.0.1}--\texttt{10.0.0.12}):
+\begin{itemize}
+    \item \textbf{Edge switch \texttt{s2}:} Victim HTTP server \texttt{h1} (\texttt{10.0.0.1}, running \texttt{python3 -m http.server 80}) and legitimate users \texttt{h2}--\texttt{h3}.
+    \item \textbf{Edge switch \texttt{s3}:} Legitimate users \texttt{h4}--\texttt{h6}.
+    \item \textbf{Edge switch \texttt{s4}:} Legitimate users \texttt{h7}--\texttt{h9} and attacker hosts \texttt{h10}--\texttt{h12}.
+\end{itemize}
+Prior to each timed run, \texttt{pingall} warms up ARP caches, switch MAC tables, and dynamic Phase~1 bindings, followed by a 2\,s settling pause.
+
+\subsection{Evaluated Controllers}
+We compare three controller modes under identical topology and workload scripts:
+\begin{enumerate}
+    \item \textbf{No Defense (\texttt{nodefense}):} POX built-in \texttt{forwarding.l2\_learning}.
+    \item \textbf{SF-DaM Baseline (\texttt{sfdam}):} Simplified implementation of SF-DaM~\cite{rabed2026} with fixed SYN threshold $K=20$, per-IP / per-spoofed-IP DROP rules (\texttt{idle\_timeout=60\,s}, no whitelist-first rule, no Trust Token), and periodic \texttt{ofp\_flow\_stats\_request} polling every 2.0\,s.
+    \item \textbf{AdaptSYN-Shield (\texttt{adaptsyn}):} Full three-phase controller described in Section~\ref{sec:architecture}.
+\end{enumerate}
+
+\subsection{Traffic Scenarios and Metrics}
+Each controller is tested across three 60-tick scenarios (one sample per tick, plus any \texttt{curl --max-time 2} timeout delay when blocked):
+\begin{itemize}
+    \item \textbf{Spoofed SYN Flood (\texttt{spoofed}):} \texttt{h10} runs \texttt{hping3 -S --rand-source -p 80 -i u1000 10.0.0.1} ($\approx$1{,}000 spoofed SYNs/s) while legitimate host \texttt{h2} issues an HTTP GET to \texttt{h1} every 1\,s via \texttt{curl}.
+    \item \textbf{Botnet SYN Flood (\texttt{botnet}):} \texttt{h10}, \texttt{h11}, and \texttt{h12} simultaneously run \texttt{hping3 -S -p 80 -i u2000 10.0.0.1} ($\approx$500 SYNs/s each, $\approx$1{,}500 SYNs/s aggregate) while \texttt{h5} curls \texttt{h1} every 1\,s.
+    \item \textbf{Flash Crowd (\texttt{flashcrowd}):} Four legitimate clients (\texttt{h2}--\texttt{h5}) run ApacheBench (\texttt{ab -n 200 -c 10 http://10.0.0.1/}) generating legitimate completed 3-way handshakes while \texttt{h2} probes HTTP status/latency every 1\,s.
+\end{itemize}
+At every tick, the runner records OVS flow table size on \texttt{s4} (\texttt{ovs-ofctl dump-flows s4 | wc -l}, which includes the 1-line \texttt{NXST\_FLOW} reply header), POX process CPU\% via \texttt{psutil}, HTTP status code, and HTTP response latency (ms) into \texttt{<mode>\_<test>.csv}. The controllers additionally log \texttt{packet\_in\_per\_sec}, \texttt{cpu\_percent}, \texttt{blocked\_ips}, and \texttt{false\_positives\_count} every 1\,s.
+
+\section{Results and Discussion}
+\label{sec:results}
+Table~\ref{tab:summary_results} consolidates all empirical metrics computed directly from the 9 per-scenario CSV files ($60$ samples per run, $540$ total scenario rows).
+
+\begin{table*}[t]
+\centering
+\caption{Summary of Real Experimental Results Across All Three Scenarios ($n=60$ Samples per Run)}
+\label{tab:summary_results}
+\footnotesize
+\renewcommand{\arraystretch}{1.15}
+\begin{tabular}{@{}llrrrrrrr@{}}
+\toprule
+\textbf{Scenario} & \textbf{Controller Mode} & \textbf{Mean Flows} & \textbf{Max Flows} & \textbf{End Flows} & \textbf{Mean CPU} & \textbf{Max CPU} & \textbf{HTTP 200} & \textbf{Mean / Max Latency} \\
+ & & \textbf{(s4)} & \textbf{(s4)} & \textbf{(s4)} & \textbf{(\%)} & \textbf{(\%)} & \textbf{Survival (\%)} & \textbf{(ms)} \\
+\midrule
+\multirow{3}{*}{Spoofed}
+ & No Defense (\texttt{l2\_learning}) & 5{,}718.02 & 6{,}526 & 6{,}198 & 61.21 & 72.70 & 100.0 (60/60) & 23.75 / 61.51 \\
+ & SF-DaM Baseline & 15{,}404.07 & 28{,}925 & 28{,}925 & 0.08 & 1.00 & 100.0 (60/60) & 159.73 / 694.38 \\
+ & \textbf{AdaptSYN-Shield} & \textbf{80.02} & \textbf{207} & \textbf{3} & \textbf{0.08} & \textbf{1.00} & \textbf{100.0 (60/60)} & \textbf{92.93 / 135.44} \\
+\midrule
+\multirow{3}{*}{Botnet}
+ & No Defense (\texttt{l2\_learning}) & 16{,}842.92 & 25{,}501 & 15{,}583 & 90.34 & 99.20 & 35.0 (21/60) & 1{,}602.06 / 2{,}019.04 \\
+ & SF-DaM Baseline & 81.32 & 208 & 4 & 0.08 & 1.00 & 100.0 (60/60) & 138.10 / 262.09 \\
+ & \textbf{AdaptSYN-Shield} & \textbf{76.25} & \textbf{208} & \textbf{4} & \textbf{1.02} & \textbf{11.20} & \textbf{100.0 (60/60)} & \textbf{290.94 / 1{,}408.45} \\
+\midrule
+\multirow{3}{*}{Flash Crowd}
+ & No Defense (\texttt{l2\_learning}) & 51.95 & 358 & 1 & 2.95 & 63.80 & 100.0 (60/60) & 10.29 / 47.70 \\
+ & SF-DaM Baseline & 41.28 & 205 & 1 & 0.67 & 36.60 & 1.7 (1/60) & 1{,}968.59 / 2{,}005.45 \\
+ & \textbf{AdaptSYN-Shield} & \textbf{79.43} & \textbf{205} & \textbf{1} & \textbf{0.07} & \textbf{1.00} & \textbf{100.0 (60/60)} & \textbf{91.93 / 145.34} \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\subsection{TCAM / Flow-Table Bloat Under Spoofed SYN Flood}
+Fig.~\ref{fig:tcam} illustrates the evolution of OVS flow entries on attacker-facing edge switch \texttt{s4} during the 60\,s spoofed SYN flood. Because SF-DaM reacts to randomized IP addresses by installing one DROP rule per forged \texttt{nw\_src}, its flow table climbs linearly throughout the entire test, reaching \textbf{28{,}925 entries} at $t=60\text{s}$ (mean \textbf{15{,}404.07})—far exceeding typical commodity hardware TCAM capacities (often 1{,}000--4{,}000 entries). Under No Defense, reactive L2 forwarding entries stabilize around \textbf{5{,}718.02} mean (peak \textbf{6{,}526}, end \textbf{6{,}198}) as old entries idle out while new spoofed packets continuously arrive.
+
+In stark contrast, AdaptSYN-Shield triggers its Phase~1 Whitelist-First Shield immediately after the sixth spoofed SYN on \texttt{h10}'s port, installing exactly two OpenFlow rules (Priority~350 ALLOW for \texttt{h10}'s legitimate tuple and Priority~300 DROP for remaining TCP traffic). Its initial transient peak of \textbf{207 entries} reflects warmup/non-TCP flows from \texttt{pingall} aging out over 30\,s; once expired, the table collapses to exactly \textbf{3 lines} (the 2 shield rules plus the 1-line \texttt{ovs-ofctl} header). Compared to SF-DaM, AdaptSYN-Shield lowers mean flow count by \textbf{99.48\%}, peak flow count by \textbf{99.28\%}, and steady-state final flow count by \textbf{99.99\%}. Compared to No Defense, it lowers mean flow count by \textbf{98.60\%} and peak by \textbf{96.83\%}.
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=\columnwidth]{fig1_tcam_spoofed.png}
+    \caption{OVS flow table entries on edge switch \texttt{s4} during the 60\,s randomized IP-spoofed SYN flood. SF-DaM exhibits linear TCAM bloat to 28{,}925 rules, whereas AdaptSYN-Shield converges to 3 lines (2 defense rules + header).}
+    \label{fig:tcam}
+\end{figure}
+
+\subsection{Control-Plane CPU and Packet-In Overhead}
+Fig.~\ref{fig:cpu} compares POX controller CPU utilization during the spoofed flood (left panel) and control-plane \texttt{Packet-In} rate recorded by the controller telemetry CSVs (right panel). Under No Defense, the controller sustains \textbf{61.21\%} mean CPU (peak \textbf{72.70\%}) during the spoofed flood and saturates at \textbf{90.34\%} mean CPU (peak \textbf{99.20\%}) during the three-attacker botnet flood. By dropping spoofed traffic at edge switch \texttt{s4}, AdaptSYN-Shield lowers spoofed-flood mean CPU by \textbf{99.86\%} relative to No Defense (to \textbf{0.08\%}, peak \textbf{1.00\%}). During the botnet flood, AdaptSYN-Shield lowers mean CPU by \textbf{98.87\%} relative to No Defense (to \textbf{1.02\%}, peak \textbf{11.20\%}); the small transient spike compared to SF-DaM (\textbf{0.08\%} mean) is the intentional cost of keeping borderline hosts observable during the 2\,s micro-probation window before hard-blocking \texttt{h10}--\texttt{h12}. During the flash crowd, AdaptSYN-Shield achieves the lowest controller CPU of all three modes: \textbf{0.07\%} mean (peak \textbf{1.00\%}), which is \textbf{90.02\%} lower than SF-DaM (\textbf{0.67\%} mean, peak \textbf{36.60\%}) and \textbf{97.74\%} lower than No Defense (\textbf{2.95\%} mean, peak \textbf{63.80\%}).
+
+Regarding the right panel of Fig.~\ref{fig:cpu}, \texttt{controller\_sfdam.csv} (321 rows, clean 1.002\,s cadence) captures the flash crowd session, exhibiting a sharp burst peaking at \textbf{741\,Packet-In/s} (mean 4.25\,Packet-In/s across the 240-row overlapping window). As noted candidly in Section~\ref{sec:limitations}, \texttt{controller\_adaptsyn.csv} suffered multi-session interleaving/overwriting across runs and therefore serves only as an upper-bound artifact rather than a direct per-scenario \texttt{Packet-In/s} comparison.
+
+\begin{figure*}[t]
+    \centering
+    \includegraphics[width=0.92\textwidth]{fig2_cpu_packetin.png}
+    \caption{Controller overhead comparison: POX CPU utilization during the spoofed SYN flood (left, from \texttt{*\_spoofed.csv}) and control-plane \texttt{Packet-In/s} from the controller telemetry logs (right). See Section~\ref{sec:limitations} for the \texttt{controller\_adaptsyn.csv} overwrite caveat.}
+    \label{fig:cpu}
+\end{figure*}
+
+\subsection{Legitimate Traffic Survival and Latency Under Attack}
+Fig.~\ref{fig:survival} evaluates legitimate client availability (left) and response latency under the botnet flood (right). In the single-attacker spoofed flood, all three modes preserve \textbf{100.0\% (60/60)} HTTP 200 delivery to co-located client \texttt{h2}, but SF-DaM inflates mean latency to \textbf{159.73\,ms} (peak \textbf{694.38\,ms}) due to constant rule insertion and 2\,s polling overhead. AdaptSYN-Shield reduces mean latency by \textbf{41.82\%} (to \textbf{92.93\,ms}) and peak latency by \textbf{80.49\%} (to \textbf{135.44\,ms}) relative to SF-DaM. (No Defense reports lower latency at 23.75\,ms in this specific single-attacker case because \texttt{h2} resides on \texttt{s2} with \texttt{h1} and already has an installed L2 fast-path flow.)
+
+Under the heavier three-attacker botnet flood ($\approx$1{,}500\,SYNs/s), No Defense collapses: legitimate client \texttt{h5} achieves only \textbf{35.0\% (21/60)} HTTP 200 survival, suffering 39 timeouts (\texttt{curl --max-time 2}), a mean latency of \textbf{1{,}602.06\,ms} (857.16\,ms even across successful replies only), and a total run duration stretched to \textbf{121.1\,s}. Both SF-DaM and AdaptSYN-Shield restore \textbf{100.0\% (60/60)} survival (\textbf{+65.0 percentage points} over No Defense). AdaptSYN-Shield cuts mean latency by \textbf{81.84\%} vs.\ No Defense (to \textbf{290.94\,ms}, max \textbf{1{,}408.45\,ms} during the initial 2\,s probation period, total duration 69.4\,s). SF-DaM records lower steady-state botnet latency (138.10\,ms) because it blocks \texttt{h10}--\texttt{h12} immediately at SYN~\#21 without waiting for a 2\,s handshake probation window—illustrating a classic responsiveness vs.\ false-positive trade-off that surfaces starkly during flash crowds.
+
+\begin{figure*}[t]
+    \centering
+    \includegraphics[width=0.92\textwidth]{fig3_legit_survival.png}
+    \caption{Legitimate HTTP client survival rate (left) and response latency under the three-attacker botnet SYN flood (right). AdaptSYN-Shield and SF-DaM both maintain 100.0\% survival under botnet flooding, whereas No Defense drops to 35.0\%.}
+    \label{fig:survival}
+\end{figure*}
+
+\subsection{Flash Crowd Resilience and False Positive Analysis}
+Fig.~\ref{fig:flashcrowd} highlights the decisive behavioral advantage of Phase~2 adaptive thresholding and Phase~3 handshake verification. When four legitimate clients (\texttt{h2}--\texttt{h5}) simultaneously run \texttt{ab -n 200 -c 10}, SF-DaM's fixed $K=20$ threshold immediately misclassifies all four benign hosts as attackers: \texttt{controller\_sfdam.csv} records \textbf{\texttt{false\_positives\_count} = 4} for \textbf{60 consecutive seconds}, collapsing \texttt{h2}'s HTTP 200 success rate to just \textbf{1.7\% (1/60)} with \textbf{59 timeouts} and a mean latency of \textbf{1{,}968.59\,ms} (stretching the run to 120.2\,s).
+
+AdaptSYN-Shield recognizes the high handshake completion ratio ($\gamma \ge 0.30$) of the ApacheBench clients, issues 10\,s Trust Tokens, and achieves \textbf{100.0\% (60/60)} HTTP 200 delivery—a \textbf{+98.3 percentage-point} gain over SF-DaM—with \textbf{95.33\% lower mean latency} (91.93\,ms vs.\ 1{,}968.59\,ms) and \textbf{90.02\% lower mean controller CPU} (0.07\% vs.\ 0.67\%). Compared to No Defense (mean 10.29\,ms, peak CPU 63.80\%), AdaptSYN-Shield trades $\approx$81\,ms of per-handshake controller inspection overhead on \texttt{SYN}/\texttt{ACK} packets to achieve a \textbf{98.43\%} reduction in peak controller CPU (1.00\% vs.\ 63.80\%) and \textbf{42.74\%} fewer peak flow entries on \texttt{s4} (205 vs.\ 358).
+
+\begin{figure*}[t]
+    \centering
+    \includegraphics[width=0.92\textwidth]{fig4_flashcrowd_fpr.png}
+    \caption{Flash crowd resilience: false-positive blocked legitimate IP count from controller logs (left) and HTTP 200 success rate during concurrent ApacheBench traffic (right). SF-DaM blocks all 4 legitimate clients for 60\,s (1.7\% success), while AdaptSYN-Shield preserves 100.0\% delivery.}
+    \label{fig:flashcrowd}
+\end{figure*}
+
+\subsection{Limitations and Threats to Validity}
+\label{sec:limitations}
+To maintain strict experimental transparency, we note four limitations:
+\begin{enumerate}
+    \item \textbf{OpenFlow 1.0 Matching Constraint:} OpenFlow 1.0 cannot match individual TCP flags (\texttt{SYN} vs.\ \texttt{ACK}). Consequently, Phase~1's Priority~300 rule drops all non-whitelisted TCP traffic on an offending access port rather than strictly \texttt{SYN}-only packets. Upgrading to OpenFlow 1.3+ or P4 enables exact flag-level matching.
+    \item \textbf{Controller CSV Overwrite / Interleaving:} Because \texttt{adaptsyn\_shield.py} and \texttt{sfdam\_baseline.py} write to fixed filenames (\texttt{controller\_adaptsyn.csv} and \texttt{controller\_sfdam.csv}), running sequential experiments overwrote earlier controller logs. In particular, \texttt{controller\_adaptsyn.csv} contains 986 interleaved rows with a timestamp regression ($\Delta t_{\min} = -455.88\text{s}$) and zeroed \texttt{packet\_in\_per\_sec}, whereas all 9 per-scenario files (\texttt{*\_<test>.csv}) are completely clean and non-overlapping. Per-run filename scoping will be added in future benchmarks.
+    \item \textbf{Single-Run Mininet Emulation:} Each scenario reflects a single 60-tick Mininet run on software OVS rather than hardware TCAM ASICs or multi-seed trials with confidence intervals.
+    \item \textbf{Single-Controller Scope:} Evaluations focus on one centralized POX instance with a 4-switch tree topology; scaling to multi-controller clusters and multi-host shared access ports remains future work.
+\end{enumerate}
+
+\section{Conclusion and Future Work}
+\label{sec:conclusion}
+This paper presented \textbf{AdaptSYN-Shield}, a three-phase, zero-polling, anti-TCAM-bloat defense framework against TCP SYN flooding attacks in SDN. By combining a dynamic Whitelist-First 2-rule spoof shield (Phase~1), an adaptive EWMA rate baseline $K_t = \max(15, \mu_t + 3\sigma_t)$ (Phase~2), and passive handshake-ratio verification with a 2\,s micro-probation window and 10\,s Trust Token (Phase~3), AdaptSYN-Shield eliminates both TCAM exhaustion and active switch-polling overhead while protecting legitimate traffic bursts. Real Mininet/OVS/POX experiments confirm that AdaptSYN-Shield reduces spoofed-flood mean flow table entries by \textbf{99.48\%} (steady-state \textbf{3} lines vs.\ \textbf{28{,}925} peak under SF-DaM), lowers spoofed/botnet POX CPU usage by \textbf{99.86\%}/\textbf{98.87\%} vs.\ No Defense, restores \textbf{100.0\%} legitimate survival under botnet flooding (vs.\ 35.0\% No Defense), and sustains \textbf{100.0\%} HTTP 200 delivery during flash crowds where fixed-threshold SF-DaM collapses to \textbf{1.7\%} by falsely blocking all four legitimate clients.
+
+Future work will port AdaptSYN-Shield to OpenFlow 1.3+ and P4/Ryu for exact TCP-flag matching and data-plane rate tracking, add per-experiment controller telemetry file naming with multi-seed confidence intervals, evaluate distributed multi-controller deployments, and test stealthy low-rate pulse SYN attacks alongside mixed spoofed-and-botnet scenarios.
+
+\balance
+\begin{thebibliography}{10}
+
+\bibitem{setitra2024}
+M.~A. Setitra, M.~Fan, I.~Benkhaddra, and Z.~E.~A. Bensalem, ``DoS/DDoS attacks in software defined networks: Current situation, challenges and future directions,'' \emph{Computer Communications}, vol.~222, pp.~77--96, 2024.
+
+\bibitem{jain2024}
+A.~K. Jain, H.~Shukla, and D.~Goel, ``A comprehensive survey on DDoS detection, mitigation, and defense strategies in software-defined networks,'' \emph{Cluster Computing}, vol.~27, no.~9, pp.~13129--13164, 2024.
+
+\bibitem{haque2025}
+M.~E. Haque, A.~Hossain, M.~S. Alam, A.~H. Siam, S.~M.~F. Rabbi, and M.~M. Rahman, ``Optimizing DDoS detection in SDNs through machine learning models,'' in \emph{Proc. IEEE 16th Int. Conf. Computational Intelligence and Communication Networks (CICN)}, 2024, doi: 10.1109/CICN63059.2024.10847458 (arXiv:2505.13493, 2025).
+
+\bibitem{rabed2026}
+A.~Rabed, F.~Abdulrazzak, A.~Al-Mqdashi, and M.~Al-Sanabani, ``SF-DaM: An efficient lightweight approach for detecting and mitigating the TCP SYN flooding attacks in SDN,'' \emph{Cybersecurity}, vol.~9, Art.~73, 2026.
+
+\bibitem{mohammadi2017}
+R.~Mohammadi, R.~Javidan, and M.~Conti, ``SLICOTS: An SDN-based lightweight countermeasure for TCP SYN flooding attacks,'' \emph{IEEE Trans. Network and Service Management}, vol.~14, no.~2, pp.~487--497, Jun.~2017.
+
+\bibitem{mohammadi2019}
+R.~Mohammadi, M.~Conti, C.~Lal, and S.~C. Kulhari, ``SYN-Guard: An effective counter for SYN flooding attack in software-defined networking,'' \emph{Int. J. Communication Systems}, 2019, doi: 10.1002/dac.4061.
+
+\bibitem{fichera2015}
+S.~Fichera, L.~Galluccio, S.~C. Grancagnolo, G.~Morabito, and S.~Palazzo, ``OPERETTA: An OPEnflow-based REmedy to mitigate TCP SYNFLOOD attacks against web servers,'' \emph{Computer Networks}, vol.~92, pp.~89--100, 2015.
+
+\bibitem{ravi2021}
+N.~Ravi, S.~M. Shalinie, C.~Lal, and M.~Conti, ``AEGIS: Detection and mitigation of TCP SYN flood on SDN controller,'' \emph{IEEE Trans. Network and Service Management}, vol.~18, no.~1, pp.~745--759, Mar.~2021 (early access 2020).
+
+\bibitem{shalini2022}
+P.~V. Shalini \emph{et al.}, ``DOCUS-DDoS detection in SDN using modified CUSUM with flash traffic discrimination and mitigation,'' \emph{Computer Networks}, 2022, doi: 10.1016/j.comnet.2022.109361.
+
+\bibitem{adhikari2025}
+T.~Adhikari, A.~K. Khan, and M.~Kule, ``ProDetect: A proactive detection approach of the TCP SYN flooding attack in the SDN controller,'' \emph{IETE J. Education}, vol.~66, no.~1, pp.~60--71, 2025, doi: 10.1080/09747338.2024.2379267.
+
+\end{thebibliography}
+
+\end{document}
